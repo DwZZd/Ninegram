@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: xcode-27
-    timeout-minutes: 180
+    timeout-minutes: 345
 
     steps:
       - name: Check out Ghostgram 13.5
@@ -87,6 +87,7 @@ jobs:
           xcodebuild -downloadComponent MetalToolchain
 
       - name: Restore Bazel cache
+        id: restore
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/bazel
@@ -192,19 +193,21 @@ jobs:
             -name '*.app' -o -name '*.appex' -o -name '*.framework' \
           \))
 
-          lipo -archs build/unsigned/Payload/Telegram.app/Telegram | grep -qw arm64
+          apps=(build/unsigned/Payload/*.app)
+          [[ ${#apps[@]} -eq 1 && -d "${apps[0]}" ]]
+          app="${apps[0]}"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          echo "Checking $app / $exe (v$version)"
+          [[ "$exe" != */* && -f "$app/$exe" && "$version" == 13.5* ]]
+          lipo -verify_arch arm64 "$app/$exe"
           (
             cd build/unsigned
             ditto -c -k --sequesterRsrc --keepParent \
               Payload ../artifacts/Ninepeaksgram.ipa
+            unzip -tq ../artifacts/Ninepeaksgram.ipa
+            shasum -a 256 ../artifacts/Ninepeaksgram.ipa
           )
-
-      - name: Save Bazel cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/bazel
-          key: bazel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-${{ github.run_id }}
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
@@ -214,3 +217,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+
+      - name: Save Bazel cache
+        if: always() && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bazel
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-${{ github.run_id }}
+
