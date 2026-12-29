@@ -2,9 +2,7 @@ name: Build iOS IPA
 
 on:
   push:
-    branches:
-      - main
-      - "feature/**"
+    branches: ["build/ios-13.5"]
   workflow_dispatch:
 
 permissions:
@@ -16,15 +14,53 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: xcode-27
     timeout-minutes: 180
 
     steps:
-      - name: Check out sources
+      - name: Check out Ghostgram 13.5
         uses: actions/checkout@v4
         with:
+          repository: ichmagmaus111/ghostgram
+          ref: 3d21282cdfde03d8f0abf18cb98a35954b87b256
+          persist-credentials: false
           submodules: recursive
-          fetch-depth: 0
+
+      - name: Check out Ninegram build helpers
+        uses: actions/checkout@v4
+        with:
+          path: .ninegram-ci
+          persist-credentials: false
+          sparse-checkout: |
+            build-system/Make
+            build-system/ci-codesign.cnf
+          sparse-checkout-cone-mode: false
+
+      - name: Apply Ninegram build settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp .ninegram-ci/build-system/Make/{GenerateProfiles,ImportCertificates}.py build-system/Make/
+          cp .ninegram-ci/build-system/ci-codesign.cnf build-system/
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          assert json.loads(Path('versions.json').read_text())['app'] == '13.5'
+          path = Path("build-system/Make/Make.py")
+          code = path.read_text(encoding='utf-8')
+          invoke = "    bazel_command_line.invoke_build()"
+          marker = "    buildParser.add_argument(\n        '--embedWatchApp',"
+          assert code.count(invoke) == code.count(marker) == 1
+          code = code.replace(invoke, """    if getattr(arguments, 'disableExtensions', False):
+                  bazel_command_line.common_build_args.append('--//Telegram:disableExtensions')
+              if getattr(arguments, 'disableProvisioningProfiles', False):
+                  bazel_command_line.set_disable_provisioning_profiles()
+              bazel_command_line.invoke_build()""")
+          code = code.replace(marker, "    buildParser.add_argument('--disableExtensions', action='store_true', help='Omit extensions from the device build.')\n    buildParser.add_argument('--disableProvisioningProfiles', action='store_true', help='Skip embedded profiles.')\n" + marker)
+          path.write_text(code)
+          PY
+          python3 -m py_compile build-system/Make/{Make,GenerateProfiles,ImportCertificates}.py
+          test "$(git hash-object build-system/Make/Make.py)" = 8617ce990c6092704dc3a731bbfc79e70793c618
 
       - name: Select required Xcode
         shell: bash
@@ -32,6 +68,15 @@ jobs:
           set -euo pipefail
           XCODE_VERSION="$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')"
           XCODE_PATH="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [[ ! -d "$XCODE_PATH" ]]; then
+            for candidate in /Applications/Xcode*.app/Contents/Developer; do
+              version=$(DEVELOPER_DIR="$candidate" xcodebuild -version | awk 'NR==1{print $2}') || continue
+              if [[ "$version" == "$XCODE_VERSION" || "$version" == "$XCODE_VERSION.0" ]]; then
+                XCODE_PATH="$candidate"
+                break
+              fi
+            done
+          fi
           if [[ ! -d "$XCODE_PATH" ]]; then
             echo "::error::Xcode ${XCODE_VERSION} is not installed on this runner"
             ls -1 /Applications/Xcode*.app || true
@@ -45,23 +90,25 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/bazel
-          key: bazel-${{ runner.os }}-x86_64-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-${{ github.run_id }}
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-${{ github.run_id }}
           restore-keys: |
-            bazel-${{ runner.os }}-x86_64-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-
-            bazel-${{ runner.os }}-x86_64-
+            bazel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-
+            bazel-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build unsigned arm64 IPA
         shell: bash
         run: |
           set -euo pipefail
+          cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
+          GG_PATCHES_ONLY=1 build-system/GGBuild.sh
           BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
-          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          COMMIT_COUNT="$GITHUB_RUN_NUMBER"
           BUILD_NUMBER="$((COMMIT_COUNT + BUILD_NUMBER_OFFSET))"
 
           export TELEGRAM_FAKE_P12_PASSWORD=ci
           CI_CODESIGNING="$RUNNER_TEMP/fake-codesigning"
           CI_CERTS="$RUNNER_TEMP/fake-certs"
-          mkdir -p "$CI_CERTS"
+          mkdir -p "$CI_CERTS" "$CI_CODESIGNING/profiles"
           openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
             -keyout "$CI_CERTS/private-key.pem" \
             -out "$CI_CERTS/certificate.pem" \
@@ -157,7 +204,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/bazel
-          key: bazel-${{ runner.os }}-x86_64-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-${{ github.run_id }}
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('MODULE.bazel.lock', 'WORKSPACE', 'versions.json') }}-${{ github.run_id }}
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
